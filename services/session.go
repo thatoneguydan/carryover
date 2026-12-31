@@ -75,12 +75,19 @@ func ConfigureWrapper(s *SessionService, gameID string, opts core.RunOptions) <-
 
 // Start begins the wrapper session (no-op in launcher mode).
 func (s *SessionService) Start() {
+	s.StartContext(context.Background())
+}
+
+// StartContext lets a wrapper linking an external prompt surface cancel a
+// pending launch. Once the game runs, the wrapper leaves the context alive
+// so the final upload and session cleanup can complete.
+func (s *SessionService) StartContext(ctx context.Context) {
 	if s.wrapGameID == "" {
 		return
 	}
 	s.startOnce.Do(func() {
 		go func() {
-			res, err := s.play(context.Background(), s.wrapGameID, s.wrapOpts)
+			res, err := s.play(ctx, s.wrapGameID, s.wrapOpts)
 			unsynced := res.PostError != nil || res.PostAction == syncer.ActionConflict
 			s.done <- SessionOutcome{ExitCode: res.ExitCode, Err: err, Unsynced: err == nil && unsynced}
 		}()

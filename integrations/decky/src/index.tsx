@@ -4,10 +4,16 @@ import {
     PanelSectionRow, playSectionClasses, Router, staticClasses,
 } from "@decky/ui";
 import { useEffect, useState } from "react";
-import { decode, describe, type Game, type Snapshot } from "../../millennium/frontend/status.ts";
-import { iconPath, libraryBadge, routeId } from "./library.ts";
+import { decode, type Game, type Snapshot } from "../../millennium/frontend/status.ts";
+import { cloudPath } from "../../millennium/frontend/cloud.ts";
+import { decisionFor, type Answer } from "../../millennium/frontend/decision.ts";
+import { decodeSession, duringSession, desktopView } from "../../millennium/frontend/session.ts";
+import { libraryBadge, routeId } from "./library.ts";
+import { dialogs } from "./dialog.tsx";
 
 const readStatus = callable<[], string>("read_status");
+const readSession = callable<[], string>("read_session");
+const answer = callable<[string, string, Answer], boolean>("answer_prompt");
 
 type History = {
     location?: { pathname?: string };
@@ -25,15 +31,14 @@ function mainWindow() {
 }
 
 function Icon({ game, stale }: { game?: Game; stale?: boolean }) {
-    return <svg width="1.32em" height="1.32em" viewBox="0 0 24 24" aria-hidden="true" fill="none"
-        stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round">
-        <path d={iconPath(game, stale)} />
+    return <svg width="1.32em" height="1.32em" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor" fillRule="evenodd">
+        <path d={cloudPath(game, stale)} />
     </svg>;
 }
 
 function GameRow({ game }: { game: Game }) {
     const [open, setOpen] = useState(false);
-    const view = describe(game, Date.now());
+    const view = desktopView(game, Date.now());
     return <PanelSectionRow>
         <ButtonItem layout="below" label={game.name} onClick={() => setOpen(!open)}
             description={open ? <div style={{ whiteSpace: "pre-line", overflowWrap: "anywhere" }}>
@@ -63,6 +68,33 @@ export default definePlugin(() => {
     let reading = false;
     let pageId: string | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let sessionTimeout: ReturnType<typeof setTimeout> | undefined;
+    let polling = false;
+    let rawSession = "";
+    let session: ReturnType<typeof decodeSession>;
+    const prompts = dialogs(answer, notify);
+
+    function report() {
+        const now = Date.now();
+        return { ...snapshot, games: snapshot.games.map(g => duringSession(g, session, now)) };
+    }
+
+    function notify() {
+        if (listeners.size) {
+            const latest = report();
+            listeners.forEach(update => update(latest));
+        }
+    }
+
+    function decisions() {
+        const decision = decisionFor(rawSession, snapshot.games, Date.now());
+        let parent: Window | undefined;
+        if (decision) {
+            try { parent = mainWindow().doc?.defaultView ?? undefined; }
+            catch { /* Fall back to Decky's default Steam window. */ }
+        }
+        prompts.update(decision, parent);
+    }
 
     // Steam remounts the row as artwork, metadata and CSS modules arrive. A
     // short, inexpensive fallback tick also handles replacement window objects.
@@ -87,7 +119,8 @@ export default definePlugin(() => {
                 findClassModule?.(m => m.AppActionButton && m.AppButtons),
                 findClassModule?.(m => m.PlayBar && m.GameStatsSection),
             ].filter(layout => !!layout);
-            badge.show(page.doc, layouts, node => getReactInstance?.(node), game, Date.now());
+            const now = Date.now();
+            badge.show(page.doc, layouts, node => getReactInstance?.(node), duringSession(game, session, now), now);
         } catch {
             pageId = undefined;
             badge.clear(); // Unsupported client layouts still have Quick Access.
@@ -98,8 +131,9 @@ export default definePlugin(() => {
         if (disposed) return;
         snapshot = decode(raw);
         if (!raw) snapshot.message = "No local report. Check the Carryover status service on your Deck.";
+        decisions();
         reconcile();
-        listeners.forEach(update => update(snapshot));
+        notify();
     }
     async function refresh() {
         if (disposed || reading) return;
@@ -118,25 +152,58 @@ export default definePlugin(() => {
         }
     }
 
+    // Launch requests can arrive from Home, Recents or the launch overlay.
+    // This reads one small local file. The background watcher owns all cloud I/O.
+    async function poll() {
+        if (disposed || polling) return;
+        polling = true;
+        try {
+            const raw = await Promise.race([
+                readSession().catch(() => ""),
+                new Promise<string>(resolve => { sessionTimeout = setTimeout(() => resolve(""), 2_000); }),
+            ]);
+            if (disposed) return;
+            if (raw === rawSession) {
+                if (raw) decisions(); // Expire abandoned prompts even without a new heartbeat.
+                return;
+            }
+            rawSession = raw;
+            session = decodeSession(raw);
+            // Re-read enrollment on every new request, including on Home where
+            // the full report isn't otherwise read. An in-flight refresh will
+            // also call decisions() after it publishes the new snapshot.
+            if (session) return await refresh();
+            decisions();
+            reconcile();
+            notify();
+        } finally {
+            clearTimeout(sessionTimeout);
+            polling = false;
+        }
+    }
+
     function QuickAccess() {
         const visible = useQuickAccessVisible();
-        const [report, setReport] = useState(snapshot);
+        const [current, setReport] = useState(report());
         useEffect(() => {
             if (!visible) return;
             listeners.add(setReport);
-            setReport(snapshot);
+            setReport(report());
             void refresh();
             return () => { listeners.delete(setReport); };
         }, [visible]);
         return <PanelSection title="Paired saves">
-            {report.message && <PanelSectionRow><p role="status">{report.message}</p></PanelSectionRow>}
-            {report.games.map(game => <GameRow key={game.appId} game={game} />)}
+            {prompts.panel()}
+            {current.message && <PanelSectionRow><p role="status">{current.message}</p></PanelSectionRow>}
+            {current.games.map(game => <GameRow key={game.appId} game={game} />)}
         </PanelSection>;
     }
 
     reconcile();
-    // Avoid background Python IPC when the Deck is in a game or on Home.
-    const statusTick = setInterval(() => (pageId || listeners.size) ? refresh() : undefined, 5_000);
+    void poll();
+    const sessionTick = setInterval(poll, 750);
+    const statusTick = setInterval(() => (pageId || listeners.size || rawSession.includes('"prompt"'))
+        ? refresh() : undefined, 5_000);
     const pageTick = setInterval(reconcile, 900);
     return {
         name: "Carryover",
@@ -147,7 +214,10 @@ export default definePlugin(() => {
             disposed = true;
             clearInterval(statusTick);
             clearInterval(pageTick);
+            clearInterval(sessionTick);
+            clearTimeout(sessionTimeout);
             clearTimeout(timeout);
+            prompts.clear();
             listeners.clear();
             badge.clear();
             unsubscribe?.();
