@@ -5,6 +5,6 @@
   "api_version": 1,
   "publish": {
     "tags": ["saves", "library"],
-    "description": "Check the status of your paired Carryover saves beside Play and in Quick Access."
+    "description": "Check paired saves beside Play and resolve save conflicts in Steam with your controller."
   }
 }

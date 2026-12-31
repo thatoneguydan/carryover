@@ -73,27 +73,33 @@ test("require one visible play-bar host and one unambiguous ID", () => {
     assert.equal(findAnchor(document, classes), undefined);
 });
 
-test("the packaged Lua reader uses exactly one path, rejects oversize and linked files, and closes handles", () => {
+test("packaged Lua reads only the two fixed files, rejects large files and links, and closes handles", () => {
     const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
     const state = lauxlib.luaL_newstate();
     lualib.luaL_openlibs(state);
     const code = [
-        "local base, ready, result, linked, closed = 'C:/Local', false, 'snapshot', false, 0",
+        "local base, ready, result, linked, closed = 'C:/Local', false, 'snapshot', '', 0",
         "package.loaded.millennium = { ready = function() ready = true end }",
         "package.loaded.utils = { getenv = function(name) assert(name == 'LOCALAPPDATA'); return base end }",
-        "package.loaded.fs = { is_file = function() return true end, is_symlink = function() return linked end }",
+        "package.loaded.fs = { is_directory = function() return true end, is_file = function() return true end, is_symlink = function(p) return p==linked end }",
+        'local dir = [[C:/Local\\Carryover]]',
+        'local status, session = dir..[[\\steam-status.json]], dir..[[\\steam-session.json]]',
         "io.open = function(path, mode)",
-        '    assert(path == [[C:/Local\\Carryover\\steam-status.json]] and mode == "rb")',
-        "    return {read = function(self,n) assert(n==524289); return result end, close = function() closed = closed+1 end}",
+        '    assert((path == status or path == session) and mode == "rb")',
+        "    return {read = function(self,n) assert(n==(path==session and 16385 or 524289)); return result end, close = function() closed = closed+1 end}",
         "end",
         "local plugin = (function()",
         compiled("backend:backend/main.lua"),
         "end)()",
         "plugin.on_load(); assert(ready)",
         "assert(readCarryoverStatus('other') == 'snapshot' and closed == 1)",
-        "linked = true; assert(readCarryoverStatus() == '' and closed == 1)",
-        "linked = false; result = string.rep('a',524289); assert(readCarryoverStatus() == '' and closed == 2)",
-        "base = nil; assert(readCarryoverStatus() == '' and closed == 2)",
+        "linked = status; assert(readCarryoverStatus() == '' and closed == 1)",
+        "linked = ''; result = string.rep('a',524289); assert(readCarryoverStatus() == '' and closed == 2)",
+        "result = 'progress'; assert(readSteamSession('other') == 'progress' and closed == 3)",
+        "linked = session; assert(readSteamSession() == '' and closed == 3)",
+        "linked = dir; assert(readSteamSession() == '' and readCarryoverStatus() == '' and closed == 3)",
+        "linked = ''; result = string.rep('a',16385); assert(readSteamSession() == '' and closed == 4)",
+        "base = nil; assert(readCarryoverStatus() == '' and readSteamSession() == '' and closed == 4)",
     ].join("\n");
     if (lauxlib.luaL_dostring(state, to_luastring(code)) !== lua.LUA_OK) assert.fail(to_jsstring(lua.lua_tostring(state, -1)));
     lua.lua_close(state);
@@ -104,10 +110,14 @@ test("the compiled Starlight frontend mounts only on matching games, preserves S
     const intervals = new Map();
     const jsx = (type, props) => ({ type, props });
     let raw = report({ ...entry, detail: "<b>local text</b>" });
+    let live = "";
+    let reads = 0;
     const registry = {
         definePlugin: fn => fn, findSP: () => desktop, playSectionClasses: { GameStatsSection: "stats" },
         ffi: (plugin, name) => {
             assert.equal(plugin, "io.carryover.status");
+            if (name === "readSteamSession") return async () => { reads++; return live; };
+            if (name === "answerSteamSession") return async () => { assert.fail("unexpected answer"); };
             assert.equal(name, "readCarryoverStatus");
             return async () => raw;
         },
@@ -129,10 +139,15 @@ test("the compiled Starlight frontend mounts only on matching games, preserves S
     assert.ok(plugin.content);
     assert.equal(plugin.content.type().type, "section");
     assert.equal(badge(), null);
+    await intervals.get(750)();
+    assert.equal(reads, 1, "launch decisions must work independently of the visible page");
     stats.dataset.appid = "-1";
-    intervals.get(750)();
+    await intervals.get(750)();
     const button = badge();
-    assert.match(button.textContent, /Synced/);
+    assert.match(button.textContent, /CLOUD STATUSUp to date/);
+    const path = button.querySelector("svg path");
+    const syncedIcon = path.getAttribute("d");
+    assert.equal(button.querySelector("svg").getAttribute("fill-rule"), "evenodd");
     assert.equal(document.getElementById("hero").childNodes.length, 0);
     assert.equal(document.getElementById("play").outerHTML, '<button id="play">Play</button>');
     button.getBoundingClientRect = () => ({ left: 100, bottom: 140 });
@@ -141,9 +156,30 @@ test("the compiled Starlight frontend mounts only on matching games, preserves S
     assert.ok(panel);
     assert.equal(panel.querySelector("b"), null);
     assert.match(panel.textContent, /<b>local text<\/b>/);
+    const session = (state, detail) => JSON.stringify({ state, detail, updatedAt: stamp, appId: entry.appId });
+    live = session("syncing", "Checking cloud saves…");
+    await intervals.get(750)();
+    assert.match(button.textContent, /Checking saves…/);
+    assert.notEqual(path.getAttribute("d"), syncedIcon);
+    assert.match(panel.textContent, /Checking cloud saves…/);
+    assert.doesNotMatch(panel.textContent, /Last upload/);
+    live = session("playing", "Saves will sync when the game closes.");
+    await intervals.get(750)();
+    assert.match(button.textContent, /Playing/);
+    live = session("syncing", "Uploading saves…");
+    await intervals.get(750)();
+    assert.match(button.textContent, /Uploading…/);
+    live = session("error", "Could not sync.");
+    await intervals.get(750)();
+    assert.match(button.textContent, /Sync error/);
+    assert.equal(document.getElementById("play").outerHTML, '<button id="play">Play</button>');
+    live = "";
+    await intervals.get(750)();
+    assert.match(button.textContent, /Up to date/);
+    assert.equal(path.getAttribute("d"), syncedIcon);
     button.onkeydown({ key: "Escape", stopPropagation() {} });
     assert.equal(panel.isConnected, false);
-    raw = report({ ...entry, state: "conflict" });
+    raw = JSON.parse(report({ ...entry, state: "conflict" })); // Millennium v3.10.0
     await intervals.get(5000)();
     assert.equal(badge(), button);
     assert.match(button.textContent, /Save conflict/);

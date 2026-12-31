@@ -107,7 +107,9 @@ func startupFailed(err error) {
 		msg += "\n\nDetails were written to " + logged
 	}
 	_, _ = fmt.Fprintln(os.Stderr, "carryover: "+err.Error())
-	showFatal(msg)
+	if !steamWrapperRequested(os.Args[1:]) {
+		showFatal(msg)
+	}
 	os.Exit(1)
 }
 
@@ -160,6 +162,9 @@ func cmdRun(args []string) int {
 	}
 	opts := core.RunOptions{Command: command, NoSync: *noSync, Emulator: *emulator}
 	gameID := fset.Arg(0)
+	if _, opted := os.LookupEnv(steamAppEnv); opted && !*headless {
+		return runSteamSession(openCore(), gameID, opts)
+	}
 	survivePolite()
 	if *headless {
 		c := openCore()

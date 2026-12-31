@@ -1,5 +1,7 @@
 import { currentApp } from "../../millennium/frontend/library.ts";
-import { appId, describe, deviceName, type Game } from "../../millennium/frontend/status.ts";
+import { appId, deviceName, type Game } from "../../millennium/frontend/status.ts";
+import { cloudPath } from "../../millennium/frontend/cloud.ts";
+import { desktopView } from "../../millennium/frontend/session.ts";
 
 type Layout = Partial<Record<"ActionRow" | "AppButtons" | "AppActionButton" | "ActionButtonAndStatusPanel" |
     "GameStatsSection" | "StatusAndStats", string>>;
@@ -49,14 +51,6 @@ export function anchorFor(doc: Document, layouts: Layout[]) {
     }
 }
 
-const cloud = "M6 18a4.5 4.5 0 0 1-.4-9 6.5 6.5 0 0 1 12.5-1.6A5.4 5.4 0 0 1 19 18";
-export function iconPath(game?: Game, stale = false) {
-    if (stale || game?.state === "unknown" || game?.state === "offline") return cloud + " M12 11v4l2 1";
-    if (game?.state === "synced") return cloud + " M8 15l3 3 5-6";
-    if (game && ["error", "conflict", "pending"].includes(game.state)) return cloud + " M12 11v3.5 M12 18v.1";
-    return cloud + " M9 14l3-3 3 3 M12 11v9";
-}
-
 function mount(host: HTMLElement, before: Element | null, id: string) {
     const doc = host.ownerDocument;
     const badge = doc.createElement("span");
@@ -66,9 +60,9 @@ function mount(host: HTMLElement, before: Element | null, id: string) {
         "pointer-events:none;flex:0 1 auto;min-width:0;max-width:165px;overflow:hidden;line-height:1.2";
     const ns = "http://www.w3.org/2000/svg";
     const svg = doc.createElementNS(ns, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.style.cssText = "flex:none;width:23px;height:23px;fill:none;stroke:currentColor;" +
-        "stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round";
+    svg.setAttribute("viewBox", "0 0 32 32");
+    svg.setAttribute("fill-rule", "evenodd");
+    svg.style.cssText = "flex:none;width:28px;height:28px;fill:currentColor;stroke:none";
     const path = doc.createElementNS(ns, "path");
     svg.append(path);
     const text = doc.createElement("span");
@@ -85,16 +79,17 @@ function mount(host: HTMLElement, before: Element | null, id: string) {
     return {
         badge,
         update(game: Game, now: number) {
-            const view = describe(game, now);
+            const view = desktopView(game, now);
             const description = ["Carryover", game.name, view.label, view.details].join(". ");
             if (previous === description) return;
             previous = description;
             badge.setAttribute("aria-label", description);
-            badge.style.color = view.color;
-            path.setAttribute("d", iconPath(game, view.stale));
+            const synced = !view.stale && game.state === "synced";
+            badge.style.color = synced ? "#8f98a0" : view.color;
+            path.setAttribute("d", cloudPath(game, view.stale));
             const active = !view.stale && (game.state === "playing" || game.state === "pending");
-            top.textContent = active && game.device ? "Carryover · " + deviceName(game.device) : "Carryover";
-            bottom.textContent = view.stale ? "Check status" : view.shortLabel;
+            top.textContent = active && game.device ? deviceName(game.device) : "Cloud Status";
+            bottom.textContent = synced ? "Up to date" : view.stale ? "Check status" : view.shortLabel;
         },
     };
 }

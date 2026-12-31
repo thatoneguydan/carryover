@@ -1,4 +1,6 @@
-import { appId, describe, type Game } from "./status.ts";
+import { appId } from "./status.ts";
+import { cloudPath } from "./cloud.ts";
+import { desktopView, type DesktopGame } from "./session.ts";
 
 type Inspect = (node: HTMLElement) => unknown;
 type Props = { overview?: { appid?: unknown }; details?: { unAppID?: unknown }; appid?: unknown; appId?: unknown; appID?: unknown };
@@ -38,7 +40,8 @@ export function currentApp(node: HTMLElement, inspect: Inspect): string | undefi
     return ids.size === 1 ? ids.values().next().value : undefined;
 }
 
-type PlayClasses = { GameStatsSection?: string; StatusAndStats?: string };
+export type PlayClasses = Partial<Record<"GameStatsSection" | "StatusAndStats" | "GameStat" |
+    "GameStatIconForced" | "GameStatRight" | "PlayBarLabel" | "PlayBarDetailLabel", string>>;
 
 function visible(node: Element) {
     return node.getClientRects().length > 0 && !node.closest("[aria-hidden=true]") &&
@@ -95,45 +98,42 @@ export function findPlayStats(doc: Document, inspect: Inspect) {
     if (found.size === 1) return found.values().next().value;
 }
 
-const cloud = "M6 18a4.5 4.5 0 0 1-.4-9 6.5 6.5 0 0 1 12.5-1.6A5.4 5.4 0 0 1 19 18";
-const symbols = {
-    check: "m8 15 3 3 5.5-6",
-    alert: "M12 11v5m0 3v.2",
-    clock: "M12 11v4l3 2",
-    sync: "m8 15 2-2 2 2m-2-2v7m4-8v7m-2-2 2 2 2-2",
-    unknown: "M10 13a2 2 0 1 1 3 1.7L12 16m0 3v.2",
-};
-
-export function mountBadge(anchor: HTMLElement, app: string) {
+export function mountBadge(anchor: HTMLElement, app: string, classes: PlayClasses = {}) {
     const doc = anchor.ownerDocument;
     const button = doc.createElement("button");
     button.type = "button";
     button.dataset.carryover = app;
-    button.style.cssText = "display:flex;order:-1;align-self:center;align-items:center;gap:8px;" +
+    button.className = classes.GameStat || "";
+    button.style.cssText = "display:flex;order:-1;align-self:center;align-items:center;" +
         "font:inherit;cursor:pointer;flex:0 1 auto;min-width:32px;max-width:190px;color:inherit;" +
-        "background:transparent;border:0;padding:3px 7px;margin-inline-end:8px;box-sizing:border-box;" +
-        "border-radius:3px;text-align:start;line-height:1.25;transition:background .12s ease";
+        "background:transparent;border:0;box-sizing:border-box;text-align:start;transition:background .12s ease;" +
+        (classes.GameStat ? "" : "padding:6px;margin-inline:5px;border-radius:4px");
+    const glyph = doc.createElement("span");
+    glyph.className = classes.GameStatIconForced || "";
+    glyph.style.cssText = "flex:none;display:flex;align-items:center;justify-content:center;width:30px;height:30px;margin:3px";
     const icon = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
-    icon.setAttribute("viewBox", "0 0 24 24");
+    icon.setAttribute("viewBox", "0 0 32 32");
     icon.setAttribute("aria-hidden", "true");
-    icon.setAttribute("style", "width:23px;height:23px;flex:none");
-    icon.setAttribute("stroke", "currentColor");
-    icon.setAttribute("stroke-linecap", "round");
-    icon.setAttribute("stroke-linejoin", "round");
-    icon.setAttribute("stroke-width", "1.8");
-    icon.setAttribute("fill", "none");
+    icon.setAttribute("style", "width:26px;height:26px;flex:none;display:block");
+    icon.setAttribute("fill", "currentColor");
+    icon.setAttribute("fill-rule", "evenodd");
     const path = doc.createElementNS(icon.namespaceURI, "path");
     icon.append(path);
+    glyph.append(icon);
     const copy = doc.createElement("span");
-    copy.style.cssText = "min-width:0;display:block";
+    copy.className = classes.GameStatRight || "";
+    copy.style.cssText = "min-width:0;display:block;padding-inline-start:5px";
     const heading = doc.createElement("span");
     const line = doc.createElement("span");
-    heading.textContent = "CARRYOVER";
+    line.setAttribute("aria-live", "polite");
+    heading.className = classes.PlayBarLabel || "";
+    line.className = classes.PlayBarDetailLabel || "";
+    heading.textContent = "CLOUD STATUS";
     const fit = "display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;";
-    heading.style.cssText = fit + "color:#acb9c7;font-size:11px;font-weight:600;letter-spacing:.5px";
-    line.style.cssText = fit + "font-size:14px;font-weight:500";
+    heading.style.cssText = fit + (classes.PlayBarLabel ? "" : "color:#ffffff85;font-size:14px;line-height:16px;letter-spacing:1px");
+    line.style.cssText = fit + (classes.PlayBarDetailLabel ? "" : "font-size:13px;line-height:16px");
     copy.append(heading, line);
-    button.append(icon, copy);
+    button.append(glyph, copy);
 
     const panel = doc.createElement("div");
     panel.id = "carryover-status-" + app;
@@ -198,26 +198,24 @@ export function mountBadge(anchor: HTMLElement, app: string) {
     button.onblur = () => { button.style.outline = ""; close(); };
     doc.addEventListener("scroll", close, true);
     doc.defaultView?.addEventListener("resize", close);
-    anchor.append(button);
+    anchor.prepend(button);
     let last = "";
     return {
         anchor, button, app,
-        update(game: Game, now: number) {
-            const { label, shortLabel, color, details, stale } = describe(game, now);
+        update(game: DesktopGame, now: number) {
+            const { label, shortLabel, color, details, stale } = desktopView(game, now);
             const full = [game.name, label, details].join("\n");
             const size = anchor.clientWidth > 0 && anchor.clientWidth < 200 ? "icon"
                 : anchor.clientWidth < 365 ? "short" : "full";
             if (full + size === last) return;
             last = full + size;
-            const symbol = stale || game.state === "unknown" ? symbols.unknown
-                : game.state === "synced" ? symbols.check
-                : game.state === "syncing" ? symbols.sync
-                : game.state === "playing" ? symbols.clock : symbols.alert;
-            path.setAttribute("d", cloud + " " + symbol);
+            path.setAttribute("d", cloudPath(game, stale));
             copy.style.display = size === "icon" ? "none" : "block";
-            line.textContent = size === "full" ? (stale ? shortLabel : label) : shortLabel;
-            icon.style.color = color;
-            line.style.color = !stale && game.state === "synced" ? "#dce4ed" : color;
+            const visibleLabel = size === "full" && !stale ? label : shortLabel;
+            if (line.textContent !== visibleLabel) line.textContent = visibleLabel;
+            const synced = !stale && game.state === "synced";
+            icon.style.color = synced ? "#ffffff66" : color;
+            line.style.color = synced ? "#ffffff52" : color;
             title.textContent = "Carryover · " + game.name;
             status.style.color = color;
             status.textContent = label;

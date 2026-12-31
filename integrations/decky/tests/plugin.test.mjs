@@ -56,22 +56,29 @@ test("when a CSS mapping changes, require a unique visible group and stay out of
 });
 
 // Exercise the real loader entry and packaged code with fake timers and a Steam page.
-async function setup(raw = report(entry)) {
+async function setup(raw = report(entry), route = "/library/app/-1/tab/0") {
     const document = page();
     const ticks = new Map();
     const timers = new Map();
     const history = {
-        location: { pathname: "/library/app/-1/tab/0" },
+        location: { pathname: route },
         listen(callback) { this.change = callback; return () => { delete this.change; }; },
     };
     const instance = { BrowserWindow: { document }, m_history: history };
     const api = {
         _version: 3,
         read: async () => raw,
+        session: "",
+        replies: [],
+        answer: async (...args) => { api.replies.push(args); return true; },
         useQuickAccessVisible: () => true,
         callable(name) {
-            assert.equal(name, "read_status");
-            return (...args) => { assert.equal(args.length, 0); return api.read(); };
+            if (name === "answer_prompt") return (...args) => api.answer(...args);
+            assert.ok(["read_status", "read_session"].includes(name));
+            return async (...args) => {
+                assert.equal(args.length, 0);
+                return name === "read_status" ? api.read() : api.session;
+            };
         },
     };
     const window = {
@@ -84,6 +91,14 @@ async function setup(raw = report(entry)) {
         findClassModule: fn => fn(classes) ? classes : undefined,
         getReactInstance: () => ({ return: { memoizedProps: { overview: { appid: -1 } } } }),
         PanelSection: "section", PanelSectionRow: "row", ButtonItem: "button",
+        DialogButton: "choice", DialogHeader: "header", DialogBodyText: "text",
+        Focusable: "focusable", ModalRoot: "modal",
+        shown: [],
+        showModal(node, parent, options) {
+            const modal = { node, parent, options, closed: false };
+            DFL.shown.push(modal);
+            return { Close() { modal.closed = true; options.fnOnClose(); } };
+        },
     };
     const start = runInNewContext(source.replace(/export \{ (\w+) as default \};/, "$1;"), {
         window, DFL, SP_REACT: React, SP_JSX: { jsx, jsxs: jsx },
@@ -103,7 +118,7 @@ test("packed plugin mounts once between controls, preserves focus targets and fa
     assert.ok(original);
     assert.equal(original.dataset.carryover, entry.appId);
     assert.equal(original.nextElementSibling.className, "xy");
-    assert.match(original.textContent, /Synced/);
+    assert.match(original.textContent, /Cloud StatusUp to date/);
     assert.equal(original.hasAttribute("tabindex"), false);
     assert.equal(original.style.pointerEvents, "none");
     assert.equal(document.querySelectorAll("button").length, 2);
@@ -134,7 +149,7 @@ test("remote pending sessions name the device and the Quick Access button expand
     }));
     assert.match(badge().textContent, /Office/);
     const section = plugin.content.type();
-    const game = section.props.children[1][0];
+    const game = section.props.children[2][0];
     let open = false;
     React.useState = () => [open, value => { open = value; }];
     const row = () => game.type(game.props).props.children;
@@ -147,7 +162,7 @@ test("remote pending sessions name the device and the Quick Access button expand
     api.read = async () => report({ ...entry, checkedAt: "2000-01-01T00:00:00Z" });
     await ticks.get(5000)();
     assert.match(badge().textContent, /Check status/);
-    assert.doesNotMatch(badge().textContent, /Synced/);
+    assert.doesNotMatch(badge().textContent, /Up to date/);
     api.read = async () => report(entry, { ...entry, appId: -1 });
     await ticks.get(5000)();
     assert.equal(badge(), null);
@@ -175,7 +190,7 @@ test("a stalled backend clears stale success, retries and cannot attach after di
     assert.equal(badge(), null);
 });
 
-test("Home idles without IPC and returning to a game reads a fresh report", async () => {
+test("Home avoids full status reads and returning to a game reads a fresh report", async () => {
     const { history, ticks, api, badge, plugin } = await setup();
     let reads = 0;
     api.read = async () => { ++reads; return report({ ...entry, state: "conflict" }); };
@@ -190,5 +205,159 @@ test("Home idles without IPC and returning to a game reads a fresh report", asyn
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(reads, 1);
     assert.match(badge().textContent, /Save conflict/);
+    plugin.onDismount();
+});
+
+const requestId = "6423afcc-e3b2-4a1f-99bc-75f0d5c052eb";
+const stampIn = seconds => new Date(Date.now() + seconds * 1000).toISOString();
+function request(kind = "lock", prompt = {}, session = {}) {
+    return JSON.stringify({
+        state: { lock: "pending", conflict: "conflict", syncError: "error" }[kind],
+        appId: entry.appId, updatedAt: stampIn(0),
+        prompt: {
+            id: requestId, kind, beforePlay: true, expiresAt: stampIn(120), device: "Office",
+            local: { files: 2, bytes: 500, newest: stamp },
+            cloud: { files: 3, bytes: 2300, newest: stamp, device: "Office" },
+            ...prompt,
+        },
+        ...session,
+    });
+}
+
+function choices(React, element) {
+    let selection;
+    React.useState = () => [selection, value => { selection = value; }];
+    const node = () => element.type(element.props);
+    const buttons = () => node().props.children.at(-1).props.children.filter(Boolean);
+    const labels = () => Array.from(buttons(), b => b.props.children);
+    const click = index => buttons()[index].props.onClick();
+    return { node, buttons, labels, click };
+}
+
+test("a live session changes the glyph and label without replacing Steam controls", async () => {
+    const { api, ticks, plugin, badge } = await setup();
+    const indicator = badge();
+    const path = indicator.querySelector("path");
+    const shape = () => path.getAttribute("d");
+    const synced = shape();
+    const states = new Set([synced]);
+    for (const phase of ["Checking", "Downloading", "Uploading"]) {
+        api.session = JSON.stringify({ appId: entry.appId, state: "syncing", detail: phase + " save", updatedAt: stampIn(0) });
+        await ticks.get(750)();
+        assert.match(indicator.textContent, new RegExp(phase));
+        assert.equal(indicator, badge());
+        states.add(shape());
+    }
+    assert.equal(states.size, 4);
+    api.session = JSON.stringify({ appId: entry.appId, state: "playing", updatedAt: stampIn(-91) });
+    await ticks.get(750)();
+    assert.equal(shape(), synced);
+    plugin.onDismount();
+});
+
+test("Home and launch routes show one device-aware native dialog and Back cancels safely", async () => {
+    const { api, ticks, plugin, DFL, document, history, React } = await setup(report(entry), "/library");
+    api.session = request();
+    await ticks.get(750)();
+    history.location.pathname = "/launching/" + entry.appId;
+    ticks.get(900)();
+    await ticks.get(750)();
+    assert.equal(DFL.shown.length, 1);
+    const modal = DFL.shown[0];
+    assert.equal(modal.node.type, "modal");
+    assert.equal(modal.parent, document.defaultView);
+    assert.equal(modal.options.bNeverPopOut, true);
+    const ui = choices(React, modal.node.props.children);
+    assert.match(ui.node().props.children[1].props.children, /Mountain.*Office/);
+    assert.deepEqual(ui.labels(), ["Cancel launch", "Play anyway"]);
+    assert.equal(ui.buttons()[0].props.preferredFocus, true);
+    assert.deepEqual(api.replies, []);
+    ui.node().props.onCancelButton({ stopPropagation() {} });
+    modal.options.fnOnClose();
+    await ui.click(1);
+    await ticks.get(750)();
+    assert.equal(modal.closed, true);
+    assert.equal(DFL.shown.length, 1);
+    assert.deepEqual(api.replies, [[entry.appId, requestId, "no"]]);
+    plugin.onDismount();
+});
+
+test("explicit Play anyway sends yes only once, while dismissing sends no or skip", async () => {
+    for (const [kind, expected] of [["syncError", "yes"], ["lock", "no"], ["conflict", "skip"]]) {
+        const { api, ticks, plugin, DFL, React } = await setup();
+        api.session = request(kind);
+        await ticks.get(750)();
+        const modal = DFL.shown[0];
+        if (expected === "yes") await choices(React, modal.node.props.children).click(1);
+        else modal.options.fnOnClose();
+        modal.node.props.onCancel();
+        assert.deepEqual(api.replies, [[entry.appId, requestId, expected]]);
+        plugin.onDismount();
+    }
+});
+
+test("each conflict choice needs explicit replacement confirmation and resets the default focus", async () => {
+    for (const side of ["local", "cloud"]) {
+        const { api, ticks, plugin, DFL, React } = await setup();
+        api.session = request("conflict", { beforePlay: side === "local" });
+        await ticks.get(750)();
+        const ui = choices(React, DFL.shown[0].node.props.children);
+        const cancel = side === "local" ? "Cancel launch" : "Decide later";
+        assert.deepEqual(ui.labels(), [cancel, "Use local save", "Use cloud save"]);
+        assert.match(JSON.stringify(ui.node().props.children[2]), /Office/);
+        ui.click(side === "local" ? 1 : 2);
+        assert.deepEqual(api.replies, []);
+        assert.deepEqual(ui.labels(), [cancel, "Replace " + (side === "local" ? "cloud" : "local") + " save"]);
+        assert.equal(ui.buttons()[0].props.preferredFocus, true);
+        assert.match(ui.node().props.children[1].props.children, /500 B/);
+        await ui.click(1);
+        assert.deepEqual(api.replies, [[entry.appId, requestId, side]]);
+        plugin.onDismount();
+    }
+});
+
+test("invalid sessions, other titles, stale callbacks, supersession and dismount never answer", async () => {
+    const { api, ticks, plugin, DFL, React } = await setup();
+    for (const raw of [
+        "{", request("lock", { expiresAt: stampIn(-1) }), request("lock", {}, { updatedAt: stampIn(-91) }),
+        request("lock", {}, { appId: "87" }), request("syncError", { beforePlay: false }),
+        request("lock", { id: "../illegal" }), request("conflict", {}, { state: "pending" }),
+    ]) {
+        api.session = raw;
+        await ticks.get(750)();
+    }
+    assert.equal(DFL.shown.length, 0);
+    api.session = request();
+    await ticks.get(750)();
+    const old = DFL.shown[0];
+    api.session = request("lock", { id: requestId.slice(0, -1) + "c" });
+    await ticks.get(750)();
+    assert.equal(old.closed, true);
+    await choices(React, old.node.props.children).click(1);
+    const latest = DFL.shown[1];
+    plugin.onDismount();
+    assert.equal(latest.closed, true);
+    await choices(React, latest.node.props.children).click(1);
+    assert.deepEqual(api.replies, []);
+});
+
+test("Quick Access can resolve an obscured prompt and a failed answer never automatically retries", async () => {
+    const { api, ticks, plugin, DFL, React } = await setup(report(entry), "/launching/4294967295");
+    DFL.showModal = () => { throw new Error("unavailable"); };
+    api.session = request();
+    await ticks.get(750)();
+    const original = React.useState;
+    const panel = () => { React.useState = original; return plugin.content.type().props.children[0]; };
+    const controls = () => choices(React, panel().props.children.at(-1));
+    let calls = 0;
+    api.answer = async () => { ++calls; return false; };
+    await controls().click(1);
+    await ticks.get(750)();
+    assert.equal(calls, 1);
+    assert.equal(panel().props.children[0].props.role, "alert");
+    api.answer = async (...args) => { api.replies.push(args); return true; };
+    await controls().click(0);
+    assert.deepEqual(api.replies, [[entry.appId, requestId, "no"]]);
+    assert.equal(panel(), null);
     plugin.onDismount();
 });

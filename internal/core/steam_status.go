@@ -10,7 +10,8 @@ import (
 	"github.com/akfaiz/carryover/internal/cloudsync/syncer"
 )
 
-// This is the entire contract shared with the read-only Millennium plugin.
+// Both Steam plugins use this report to identify eligible games. The launcher
+// publishes time-limited decisions separately while a play session is active.
 // Do not expose settings, remote paths, error strings or credentials here.
 type SteamReport struct {
 	Version   int               `json:"version"`
@@ -62,7 +63,7 @@ func (c *Core) checkSteamStatus(ctx context.Context, job syncer.Job, s *SteamGam
 		s.Device = local
 		switch {
 		case info.Paused:
-			s.State, s.Detail = "conflict", "Review this save in Carryover before playing."
+			s.State, s.Detail = "conflict", "Review the local and cloud saves before playing."
 		case !info.Ended && (info.Detached || lockErr == nil):
 			s.State, s.Detail = "playing", "This session has not finished syncing."
 		default:
@@ -104,7 +105,7 @@ func (c *Core) checkSteamStatus(ctx context.Context, job syncer.Job, s *SteamGam
 	s.Device = plan.RemoteSummary.DeviceName
 	switch plan.Action {
 	case syncer.ActionConflict:
-		s.State, s.Detail = "conflict", "Both saves changed. Choose which to keep in Carryover."
+		s.State, s.Detail = "conflict", "Both saves changed. Choose which to keep when you start the game."
 	case syncer.ActionPush:
 		s.State, s.Device, s.Detail = "pending", local, "This device has changes to upload."
 	case syncer.ActionPull:
