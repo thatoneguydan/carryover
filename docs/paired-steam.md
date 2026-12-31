@@ -23,6 +23,10 @@ The detached watcher retries interrupted uploads with backoff for up to 72 hours
 
 If a device is lost, first preserve all surviving saves. Run `carryover steam-pending <game-id>` to find the device and session IDs. Only when that particular session is unrecoverable, run `carryover steam-retire <game-id> <device-id> <session-id> --confirm-lost-device`. This removes a warning. It cannot recover unsent progress. If the lost device returns, back up its local data before reconnecting.
 
+## Steam Deck status
+
+Follow the [Decky plugin guide](../integrations/decky/README.md) to install the user status watcher and the Decky ZIP. Open Quick Access → Decky → Carryover for details. The Library indicator is passive so controller focus stays on the normal Steam controls. Launch-time checks run even when the panel is closed.
+
 ## Windows status
 
 Follow the [Millennium plugin guide](../integrations/millennium/README.md). `carryover steam-status` publishes one snapshot. `carryover steam-status --watch` checks about once per minute until stopped. It can run at sign-in. Start the watcher after configuring the remote. Only eligible games appear. The plugin reads the local report and displays a stale indication after two minutes. Steam updates may affect the Play bar. Launch checks run in Carryover independently.
@@ -41,6 +45,6 @@ go build -trimpath -ldflags="-s -w" -o dist/carryover .
 Remove-Item Env:GOOS,Env:GOARCH
 ```
 
-Make the Linux binary executable after transferring it. Use the normal desktop runtime dependencies described in the [upstream guide](steam-deck.md). Run `npm ci --ignore-scripts` and `npm test` in `integrations/millennium` to verify and package the plugin.
+Make the Linux binary executable after transferring it. Use the normal desktop runtime dependencies described in the [upstream guide](steam-deck.md). Run `npm ci --ignore-scripts` and `npm test` in each of `integrations/millennium` and `integrations/decky` to verify and package the plugins.
 
 Keep the fork's `main` as an unmodified upstream mirror. The working release branch is `paired`. Preserve the original Go module path. To refresh it, configure `upstream` once to point at `https://github.com/akfaiz/carryover.git`. Fetch upstream and origin, create an update branch from `origin/paired`, then merge `upstream/main` there. Run the Go and plugin checks, review session and catalog changes, and merge a PR into the fork's `paired` branch. Fast-forward the fork's mirror separately. Never force-push the mirror or publish your private settings, reports or game files.
