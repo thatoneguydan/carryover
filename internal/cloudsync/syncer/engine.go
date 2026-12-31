@@ -58,6 +58,9 @@ type Engine struct {
 	// of it again in this one.
 	WriteFormat int
 	OnEvent     func(Event)
+	// BeforeApply revalidates eligibility immediately before a save write.
+	BeforeApply func(ctx context.Context, job Job) error
+	AfterApply  func(job Job)
 }
 
 // Job describes the saves of one game on this device.
@@ -81,11 +84,13 @@ func (j Job) StateID() string {
 
 // Plan is the result of comparing local and cloud.
 type Plan struct {
-	Job    Job       `json:"-"`
-	Action Action    `json:"action"`
-	Local  *Manifest `json:"-"`
-	Remote *Manifest `json:"-"`
-	Last   *Manifest `json:"-"`
+	// Keep the configured paths as well as the folders resolved at scan time.
+	configured Job
+	Job        Job       `json:"-"`
+	Action     Action    `json:"action"`
+	Local      *Manifest `json:"-"`
+	Remote     *Manifest `json:"-"`
+	Last       *Manifest `json:"-"`
 
 	LocalSummary  Summary `json:"local"`
 	RemoteSummary Summary `json:"remote"`
@@ -95,20 +100,11 @@ type Plan struct {
 	// nil if listing failed. A push reuses it while fresh.
 	cloudFiles    map[string]int64
 	cloudListedAt time.Time
-	// plannedAt is when the cloud was read for this plan.
-	plannedAt time.Time
 }
 
 // cloudListingMaxAge is how long a push trusts the plan's cloud listing (a
 // conflict prompt can keep a plan waiting).
 const cloudListingMaxAge = 2 * time.Minute
-
-// planFreshFor is how long after planning a push goes ahead without looking
-// at the cloud manifest again before it uploads. A plan that waited longer (a
-// conflict prompt) may be out of date: another device may have pushed since,
-// and uploading over its files would leave the cloud with a mix of both
-// versions that matches no manifest.
-var planFreshFor = 10 * time.Second
 
 // errCloudChanged is returned by a push when another device synced meanwhile.
 var errCloudChanged = msg.SyncCloudChanged.Err()
@@ -165,6 +161,7 @@ func (e *Engine) plan(ctx context.Context, job Job) (*Plan, error) {
 	if err := validateJob(job); err != nil {
 		return nil, err
 	}
+	configured := job
 	job = withResolvedSlots(job)
 	st, err := e.States.Load(job.StateID())
 	if err != nil {
@@ -191,7 +188,8 @@ func (e *Engine) plan(ctx context.Context, job Job) (*Plan, error) {
 		listed, listErr = e.Client.ListFiles(ctx, currentDir(job.GameID))
 	}()
 	e.emit(job.GameID, "scan", msg.SyncScanning.Msg(), cloud.Progress{})
-	local, err := ScanLocal(ctx, job.Slots, st.LastSynced)
+	// Fixed-size saves can change contents without changing the modification time.
+	local, err := ScanLocal(ctx, job.Slots, nil)
 	e.emit(job.GameID, "scan", msg.SyncCheckingCloud.Msg(), cloud.Progress{})
 	<-manifestDone
 	<-listDone
@@ -206,7 +204,7 @@ func (e *Engine) plan(ctx context.Context, job Job) (*Plan, error) {
 	}
 	// Compare like with like: the local scan only has what the slots' filters
 	// let through, so the manifests are cut down the same way.
-	p := &Plan{Job: job, Local: local, Last: filterManifest(st.LastSynced, job.Slots), HasRemote: found, plannedAt: cloudListedTime}
+	p := &Plan{configured: configured, Job: job, Local: local, Last: filterManifest(st.LastSynced, job.Slots), HasRemote: found}
 	if listErr == nil {
 		p.cloudFiles, p.cloudListedAt = listed, cloudListedTime
 	}
@@ -224,10 +222,35 @@ func (e *Engine) plan(ctx context.Context, job Job) (*Plan, error) {
 // It returns the action actually performed.
 func (e *Engine) Apply(ctx context.Context, p *Plan, res Resolution) (Action, error) {
 	start := time.Now()
+	if err := e.validatePlan(ctx, p); err != nil {
+		return ActionNone, err
+	}
+	set, err := e.pending(ctx, p.Job.GameID)
+	if err != nil {
+		return ActionNone, err
+	}
+	if err := set.check(p.Job.StateID()); err != nil {
+		return ActionNone, err
+	}
+	// A handoff can complete even during a very recent plan. Recheck
+	// before any save mutation, not just after uploading its files.
+	if err := e.checkCloudUnchanged(ctx, p); err != nil {
+		return ActionNone, err
+	}
 	action, summary, err := e.apply(ctx, p, res)
+	if err == nil && len(set.own) > 0 {
+		// Once the manifest was committed a late cancellation during
+		// housekeeping cannot undo it. Verify before retiring the warning.
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		err = e.resolvePending(checkCtx, p.Job, set.own)
+	}
 	// A cancel that came once there was nothing left to cut short (a push
 	// deleting old objects) didn't cancel the sync.
 	cancelled := err != nil && ctx.Err() != nil
+	if err == nil && e.AfterApply != nil {
+		e.AfterApply(p.Job)
+	}
 	logApply(p, res, action, summary, err, cancelled, time.Since(start))
 	return action, err
 }
@@ -358,11 +381,6 @@ func (e *Engine) progress(gameID, phase string, text msg.Message) func(cloud.Pro
 // were never on this device, so they are backed up even with backups off.
 func (e *Engine) push(ctx context.Context, p *Plan, overUnseen bool) (*Manifest, msg.Message, error) {
 	id := p.Job.GameID
-	if time.Since(p.plannedAt) > planFreshFor {
-		if err := e.checkCloudUnchanged(ctx, p); err != nil {
-			return nil, msg.Message{}, err
-		}
-	}
 	// One listing of the cloud folder serves the delta and the backup; the
 	// plan's is reused while fresh.
 	listed := p.cloudFiles
@@ -799,6 +817,9 @@ type Lock struct {
 	Device     string    `json:"device"`
 	DeviceName string    `json:"deviceName"`
 	Since      time.Time `json:"since"`
+	SessionID  string    `json:"sessionId,omitempty"`
+	StateKey   string    `json:"stateKey,omitempty"`
+	WaitFor    []string  `json:"waitFor,omitempty"`
 }
 
 // LockStaleAfter is how long a cloud lock is honoured.

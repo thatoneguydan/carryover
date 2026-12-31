@@ -10,28 +10,26 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akfaiz/carryover/internal/app/appdir"
 	"github.com/akfaiz/carryover/internal/app/msg"
 	"github.com/akfaiz/carryover/internal/cloudsync/syncer"
 )
 
-// A session marker records that a play session on this device holds the game's
-// cloud lock. Play writes it before taking the lock and removes it once the
-// lock is released. A marker left behind means the wrapper was killed (Steam's
-// "Exit Game" sends SIGKILL, or the machine lost power) before it could release
-// the lock, so other devices would keep warning "being played here" until the
-// lock goes stale. RecoverSessions releases such locks; FinishSession (run by
-// the session watcher, outside the game's process tree) also uploads the saves.
+// A session marker lets another process recover an interrupted upload.
+// It is retained through failed attempts and explicit postponement. The
+// separate per-session cloud record warns other devices even after sleep.
 
 const sessionExt = ".session"
 
 // sessionInfo is the content of a session marker: which profile is played, so
 // a watcher can upload its saves. Markers written by older versions are empty.
 type sessionInfo struct {
-	Game     string `json:"game"`
-	Emulator string `json:"emulator,omitempty"`
-	// Ended: the session ended on its own but couldn't finish (offline after
-	// playing; the user was told). Only the cloud lock is left to release,
-	// and the saves to upload, which the next sync does anyway.
+	Pending   *syncer.Lock `json:"pending,omitempty"`
+	Published bool         `json:"published,omitempty"`
+	Paused    bool         `json:"paused,omitempty"` // cancellation or unresolved conflict
+	Game      string       `json:"game"`
+	Emulator  string       `json:"emulator,omitempty"`
+	// Ended indicates the game closed while its save session remains unresolved.
 	Ended bool `json:"ended,omitempty"`
 	// Detached: the session was started with StartSession, so no process
 	// holds the game's local lock while it is played. Until it ends
@@ -52,8 +50,7 @@ func (c *Core) markSession(cloudKey, gameID, emuID string) {
 }
 
 func (c *Core) writeSession(cloudKey string, info sessionInfo) {
-	b, _ := json.Marshal(info)
-	if err := os.WriteFile(c.sessionMarkerPath(cloudKey), b, 0o644); err != nil {
+	if err := appdir.WriteJSONAtomic(c.sessionMarkerPath(cloudKey), info); err != nil {
 		log.Printf("session marker %s: %v", cloudKey, err)
 	}
 }
@@ -63,13 +60,16 @@ func (c *Core) clearSession(cloudKey string) {
 }
 
 // readSession reads a session marker. ok is false when there is none; an old
-// (empty) or unreadable marker gives a zero sessionInfo.
+// (empty) marker gives a zero sessionInfo. Never recover from partial JSON.
 func (c *Core) readSession(cloudKey string) (info sessionInfo, ok bool) {
 	b, err := os.ReadFile(c.sessionMarkerPath(cloudKey))
 	if err != nil {
 		return info, false
 	}
-	_ = json.Unmarshal(b, &info)
+	if len(b) != 0 && json.Unmarshal(b, &info) != nil {
+		log.Printf("session marker %s could not be read; leaving it for recovery", cloudKey)
+		return sessionInfo{}, false
+	}
 	return info, true
 }
 
@@ -101,69 +101,47 @@ func (c *Core) OpenSessions() []OpenSession {
 	return out
 }
 
-// RecoverSessions releases the cloud locks of play sessions that were killed
-// before they could do it themselves, and returns how many games it cleaned
-// up. Sessions still running (their local lock is held) are left alone. It
-// does nothing without a cloud remote; a marker whose release fails stays for
-// the next call.
+// RecoverSessions attempts the same upload-only recovery as the detached
+// watcher. Releasing a lock by itself would claim unuploaded progress is safe.
 func (c *Core) RecoverSessions(ctx context.Context) (int, error) {
 	if !c.CloudConfigured() {
 		return 0, nil
 	}
 	entries, err := os.ReadDir(c.Dirs.StateDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
 		return 0, err
 	}
-	var eng *syncer.Engine
 	recovered := 0
-	for _, e := range entries {
-		id, ok := strings.CutSuffix(e.Name(), sessionExt)
-		if !ok || e.IsDir() {
+	var failed error
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), sessionExt)
+		if !ok || entry.IsDir() || c.SessionOpen(id) {
 			continue
 		}
-		if _, ok := c.playing.Load(id); ok {
-			continue // this process is playing it: AcquireLocalLock can't tell
+		done, notice, err := c.finishSession(ctx, id, 0, false, true)
+		if errors.Is(err, syncer.ErrLocked) {
+			continue
 		}
-		if c.SessionOpen(id) {
-			continue // started with StartSession and not ended: still being played
+		if offline(ctx, err) {
+			break
 		}
-		// Holding the local lock proves no live Carryover process is playing
-		// this game; a dead process's lock is taken over.
-		lock, err := syncer.AcquireLocalLock(c.Dirs.StateDir(), id)
 		if err != nil {
-			continue
-		}
-		if eng == nil {
-			// Checked once, and only when there is something to release: an
-			// offline release would hold the game's local lock for minutes,
-			// and a Play started meanwhile couldn't take it.
-			if err = c.Online(ctx); err == nil {
-				eng, err = c.Engine()
-			}
-			if err != nil {
-				lock.Release()
-				if offline(ctx, err) {
-					log.Printf("recover sessions: offline, left for the next start or sync: %v", err)
-					return recovered, nil
-				}
-				return recovered, err
+			failed = errors.Join(failed, err)
+			if ctx.Err() != nil {
+				break
 			}
 		}
-		err = eng.ReleaseLock(ctx, id)
-		if err == nil {
-			c.clearSession(id)
+		if notice != nil {
+			_ = c.SaveNotice(*notice)
+		}
+		if done {
 			recovered++
-			log.Printf("released the cloud lock of an interrupted session of game %s", id)
-		}
-		lock.Release()
-		if err != nil {
-			return recovered, err
 		}
 	}
-	return recovered, nil
+	return recovered, failed
 }
 
 // FinishSession completes the play session of cloudKey if its wrapper was
@@ -181,14 +159,14 @@ func (c *Core) RecoverSessions(ctx context.Context) (int, error) {
 // When the cloud can't be reached it returns at once with an error wrapping
 // ErrOffline and keeps the marker for RecoverSessions or the next session.
 func (c *Core) FinishSession(ctx context.Context, cloudKey string, settle time.Duration) (finished bool, notice *Notice, err error) {
-	return c.finishSession(ctx, cloudKey, settle, false)
+	return c.finishSession(ctx, cloudKey, settle, false, false)
 }
 
 // finishSession is FinishSession; onlyEnded finishes only a session that has
 // ended (its marker says Ended) and leaves one that started again alone: the
 // marker is checked once the game's local lock is held, which a new session
 // holds while it starts.
-func (c *Core) finishSession(ctx context.Context, cloudKey string, settle time.Duration, onlyEnded bool) (finished bool, notice *Notice, err error) {
+func (c *Core) finishSession(ctx context.Context, cloudKey string, settle time.Duration, onlyEnded, recovering bool) (finished bool, notice *Notice, err error) {
 	if _, ok := c.readSession(cloudKey); !ok || !c.CloudConfigured() {
 		return false, nil, nil
 	}
@@ -213,7 +191,7 @@ func (c *Core) finishSession(ctx context.Context, cloudKey string, settle time.D
 		}
 	}
 	info, ok := c.readSession(cloudKey)
-	if !ok || (onlyEnded && !info.Ended) {
+	if !ok || info.Paused || (onlyEnded && !info.Ended) || (recovering && info.Detached && !info.Ended) {
 		return false, nil, nil // recovered by someone else meanwhile, or played again
 	}
 	// Offline, the upload and the release below would retry for minutes
@@ -234,14 +212,20 @@ func (c *Core) finishSession(ctx context.Context, cloudKey string, settle time.D
 	}
 	switch {
 	case info.Ended:
-		log.Printf("session %s ended offline: finishing it", cloudKey)
+		log.Printf("session %s pending: finishing it", cloudKey)
 	case info.Detached:
 		log.Printf("session %s ended: finishing it", cloudKey)
 	default:
 		log.Printf("session %s ended without finishing (killed): finishing it", cloudKey)
 	}
 	if info.Game != "" {
-		notice = c.uploadAfterKill(ctx, eng, info)
+		notice = c.uploadAfterKill(ctx, eng, cloudKey, &info)
+		if notice != nil && (notice.Kind == NoticeConflict || notice.Kind == NoticeFailed) {
+			info.Ended = true
+			info.Paused = notice.Kind == NoticeConflict
+			c.writeSession(cloudKey, info)
+			return false, notice, nil
+		}
 	}
 	if err := eng.ReleaseLock(ctx, cloudKey); err != nil {
 		return false, notice, err
@@ -269,18 +253,24 @@ func (c *Core) offlineNotice(info sessionInfo) *Notice {
 // if the cloud changed meanwhile, that is a conflict for the user to resolve
 // (flagged as Play does without an answer), and never a download into a game
 // folder nobody is looking at.
-func (c *Core) uploadAfterKill(ctx context.Context, eng *syncer.Engine, info sessionInfo) *Notice {
+func (c *Core) uploadAfterKill(ctx context.Context, eng *syncer.Engine, cloudKey string, info *sessionInfo) *Notice {
 	key := SyncKey(info.Game, info.Emulator)
 	g, err := c.Library.Get(info.Game)
 	if err != nil {
 		log.Printf("finish session %s: %v", key, err)
-		return nil // deleted meanwhile: nothing to upload
+		return &Notice{Time: time.Now(), Key: key, Title: info.Game, Kind: NoticeFailed, Err: err.Error()}
 	}
 	n := &Notice{Time: time.Now(), Key: key, Title: g.Name}
 	if info.Emulator != "" {
 		n.Title += " (" + c.ProfileName(info.Emulator) + ")"
 	}
 	job, err := c.JobFor(g, info.Emulator)
+	if err == nil && job.GameID != cloudKey {
+		err = errors.New("game profile changed since the interrupted session")
+	}
+	if err == nil {
+		err = c.publishIfNeeded(ctx, eng, job, info)
+	}
 	if err == nil {
 		var plan *syncer.Plan
 		if plan, err = eng.Plan(ctx, job); err == nil {
@@ -300,6 +290,9 @@ func (c *Core) uploadAfterKill(ctx context.Context, eng *syncer.Engine, info ses
 					return n
 				}
 			default:
+				if err = eng.FinishUnchanged(ctx, plan); err != nil {
+					break
+				}
 				log.Printf("finish session %s: nothing to upload (%s)", key, plan.Action)
 				return nil
 			}

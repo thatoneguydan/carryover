@@ -1,0 +1,16 @@
+[plugin]
+id = "io.carryover.status"
+name = "Carryover"
+version = "0.1.0"
+author = "Carryover contributors"
+description = "Show the latest save check from Carryover for paired games."
+
+[backend]
+entry = "backend/main.lua"
+sources = ["backend/**/*.lua"]
+
+[frontend]
+entry = "frontend/index.tsx"
+
+[compiler]
+output_path = "dist/io.carryover.status.star"

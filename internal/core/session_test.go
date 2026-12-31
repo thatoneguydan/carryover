@@ -201,8 +201,7 @@ func mustFind(t *testing.T, c *Core, id string) library.Game {
 	return g
 }
 
-// The lock is written in the background while the game starts; it must be
-// gone again once the session ends.
+// Only a successful sync releases the session warning.
 func TestPlayReleasesLock(t *testing.T) {
 	c, id, _, cloudDir := newPlayable(t)
 	res, err := c.Play(context.Background(), id, RunOptions{}, &cancelUI{})
@@ -374,6 +373,8 @@ func TestFinishSessionConflict(t *testing.T) {
 	c, id, saves, cloudDir := killedSession(t)
 	other, err := c.Engine()
 	require.NoError(t, err)
+	// Simulate a legacy client that ignored the first device's lock.
+	require.NoError(t, other.ReleaseLock(context.Background(), id))
 	other.Device = syncer.Device{ID: "deck", Name: "deck"}
 	other.States = &syncer.StateStore{Dir: t.TempDir()}
 	otherSaves := t.TempDir()
@@ -387,7 +388,8 @@ func TestFinishSessionConflict(t *testing.T) {
 
 	finished, notice, err := c.FinishSession(context.Background(), id, 0)
 	require.NoError(t, err)
-	require.True(t, finished)
+	require.False(t, finished)
+	requireMarker(t, c, id, true)
 	require.NotNil(t, notice)
 	require.Equal(t, NoticeConflict, notice.Kind)
 	local, _ := os.ReadFile(filepath.Join(saves, "a.sav"))
@@ -408,6 +410,8 @@ func TestFinishSessionNeverDownloads(t *testing.T) {
 	cur := filepath.Join(cloudDir, "games", id, "current", "saves", "a.sav")
 	other, err := c.Engine()
 	require.NoError(t, err)
+	// Simulate a legacy client that ignored the first device's lock.
+	require.NoError(t, other.ReleaseLock(context.Background(), id))
 	other.Device = syncer.Device{ID: "deck", Name: "deck"}
 	other.States = &syncer.StateStore{Dir: t.TempDir()}
 	otherSaves := t.TempDir()
@@ -467,7 +471,8 @@ func TestFinishSessionFailed(t *testing.T) {
 	require.NoError(t, err)
 	finished, notice, err := c.FinishSession(context.Background(), id, 0)
 	require.NoError(t, err)
-	require.True(t, finished, "the lock must still be released")
+	require.False(t, finished, "failed upload was treated as complete")
+	requireMarker(t, c, id, true)
 	require.NotNil(t, notice)
 	require.Equal(t, NoticeFailed, notice.Kind)
 	require.NotEmpty(t, notice.Err)

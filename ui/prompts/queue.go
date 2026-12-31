@@ -127,10 +127,10 @@ func (q *Queue) next() {
 		q.emu = newEmuState(q, p, answer)
 		body = q.emu.body
 	case p.Kind == "lock" && p.Lock != nil:
-		d.Title = i18n.L("{{.Game}} is being played elsewhere", map[string]any{"Game": p.GameName})
+		d.Title = i18n.L("{{.Game}} still has an unsynced session", map[string]any{"Game": p.GameName})
 		back = "no"
 		body = func(c *ui.Context, nav *kit.Navigator) {
-			ui.Text(c, i18n.L("{{.Device}} started playing at {{.Time}}. If you play here too, you may get a save conflict when both devices upload.",
+			ui.Text(c, i18n.L("{{.Device}} started playing at {{.Time}} and hasn’t finished syncing. Playing here uses your local save. Uploads will wait for that session to finish.",
 				map[string]any{"Device": p.Lock.DeviceName, "Time": components.FmtDate(p.Lock.Since)})).Wrap()
 			kit.Footer(c, func() {
 				btn(c, nav, i18n.L("Cancel"), "no", false, true)

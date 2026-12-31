@@ -37,8 +37,13 @@ Usage:
                                              --dry-run shows what would happen; with --all,
                                              --push/--pull ask first unless --yes is given
   carryover list                             list games and their ids
-  carryover update [--check] [--channel stable|prerelease]
-                                             install the newest version
+  carryover steam-inventory                  show device IDs and local shortcut IDs
+  carryover steam-refresh                    exchange device and game settings
+  carryover steam-pair <game> <peer-id> <app-id> [--verified-no-cloud]
+  carryover steam-unpair <game>              revoke this device's permission
+  carryover steam-status [--watch]           publish read-only status for Steam
+  carryover steam-pending <game>             show other devices' unsent sessions
+  carryover steam-retire <game> <device-id> <session-id> --confirm-lost-device
   carryover --version                        print the version
 
 <game> is a game id or its exact name. With "-- cmd" (e.g. Steam's
@@ -51,11 +56,14 @@ without it syncs every profile set up on this device.
 
 func main() {
 	attachConsole()
+	configureDesktop()
 	args := os.Args[1:]
 	if len(args) == 0 {
 		applog.Exit(runGUI("", core.RunOptions{}))
 	}
 	switch args[0] {
+	case "steam-inventory", "steam-refresh", "steam-pair", "steam-unpair", "steam-status", "steam-pending", "steam-retire":
+		applog.Exit(steamCommand(args))
 	case "run":
 		applog.Exit(cmdRun(args[1:]))
 	case "sync":
@@ -82,6 +90,7 @@ func openCore() *core.Core {
 		startupFailed(err)
 	}
 	setupLogFile(c)
+	c.PairedSteam = pairedDesktop
 	return c
 }
 
@@ -554,10 +563,24 @@ func cmdFinishSession(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	deadline := time.Now().Add(watchMax)
+	backoff := 30 * time.Second
+	var lastNotice string
 	for {
 		finished, notice, err := c.FinishSession(ctx, key, watchSettle)
-		if notice != nil {
+		if notice != nil && string(notice.Kind) != lastNotice {
 			tellUser(c, *notice)
+			lastNotice = string(notice.Kind)
+		}
+		if c.PairedSteam && (errors.Is(err, core.ErrOffline) || (!finished && notice != nil && notice.Kind == core.NoticeFailed)) && time.Now().Add(backoff).Before(deadline) {
+			// Normal play releases the local lock before this retry. A paused
+			// session or a conflict must wait for an explicit decision.
+			select {
+			case <-ctx.Done():
+				return 130
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, 5*time.Minute)
+			continue
 		}
 		switch {
 		case errors.Is(err, syncer.ErrLocked): // still being played

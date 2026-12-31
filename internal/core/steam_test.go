@@ -99,8 +99,7 @@ func TestLabelOr(t *testing.T) {
 	require.Equal(t, "saves", labelOr(library.SaveSlot{Key: "saves"}), "labelOr without label")
 }
 
-// HeadlessUI never blocks: conflicts are skipped, play continues despite a
-// lock or a sync failure, and every message is logged.
+// HeadlessUI cannot consent to bypass a lock or a sync failure.
 func TestHeadlessUI(t *testing.T) {
 	var logged []string
 	ui := HeadlessUI{Logf: func(f string, a ...any) { logged = append(logged, f) }}
@@ -109,8 +108,8 @@ func TestHeadlessUI(t *testing.T) {
 
 	ui.Status("sync", msg.Raw("Checking"))
 	require.Equal(t, syncer.ResolveAuto, ui.ResolveConflict(ctx, g, nil, true))
-	require.True(t, ui.ConfirmLock(ctx, g, &syncer.Lock{DeviceName: "Deck", Since: time.Now()}), "ConfirmLock refused")
-	require.True(t, ui.ConfirmSyncFailure(ctx, g, context.DeadlineExceeded, false), "ConfirmSyncFailure refused")
+	require.False(t, ui.ConfirmLock(ctx, g, &syncer.Lock{DeviceName: "Deck", Since: time.Now()}), "accepted remote lock")
+	require.False(t, ui.ConfirmSyncFailure(ctx, g, context.DeadlineExceeded, false), "accepted failure")
 	ui.GameRunning(true)
 	ui.SyncCancelable(func() {})
 	require.Len(t, logged, 4)

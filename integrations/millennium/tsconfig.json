@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "module": "ESNext",
+    "target": "ES2022",
+    "jsx": "react-jsx",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "paths": {
+      "millennium": [
+        "./.millennium/lsp/ts"
+      ]
+    }
+  },
+  "include": [
+    "frontend/**/*",
+    ".millennium/**/*.d.ts"
+  ]
+}

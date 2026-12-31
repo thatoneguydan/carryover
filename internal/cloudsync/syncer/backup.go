@@ -504,6 +504,12 @@ func (e *Engine) ListBackups(ctx context.Context, gameID string) ([]Backup, erro
 // RestoreBackup replaces the local saves with a backup and uploads them as the
 // new cloud version. The current local saves are backed up first.
 func (e *Engine) RestoreBackup(ctx context.Context, job Job, name string) error {
+	if err := e.ValidateApply(ctx, job); err != nil {
+		return err
+	}
+	if err := e.CheckPending(ctx, job.GameID); err != nil {
+		return err
+	}
 	if err := validateJob(job); err != nil {
 		return err
 	}

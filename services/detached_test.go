@@ -92,7 +92,11 @@ func TestBeginAndEnd(t *testing.T) {
 		require.Fail(t, "Begin never returned")
 	}
 	require.NoError(t, r.err)
-	assert.Equal(t, syncer.ActionPush, r.start.PreAction)
+	assert.Equal(t, syncer.ActionNone, r.start.PreAction)
+	assert.NoFileExists(t, filepath.Join(cloudDir, "games", g.ID, "manifest.json"))
+	original, err := os.ReadFile(lockFile)
+	require.NoError(t, err)
+	require.Equal(t, b, original, "override replaced the original device's lock")
 	assert.Equal(t, "playing", last().Phase)
 	assert.True(t, c.SessionOpen(g.ID))
 	assert.False(t, sessions.IsRunning(g.ID), "Begin's bookkeeping outlived it")
@@ -105,6 +109,8 @@ func TestBeginAndEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, all, "SyncAll synced a game being played")
 
+	// The first device closes without changing its save.
+	require.NoError(t, os.Remove(lockFile))
 	require.NoError(t, os.WriteFile(filepath.Join(saves, "b.sav"), []byte("played"), 0o644))
 	notice, err := sessions.End(g.ID)
 	require.NoError(t, err)

@@ -244,5 +244,10 @@ func (c *Core) JobFor(g library.Game, emulatorID string) (syncer.Job, error) {
 	if len(job.Slots) == 0 {
 		return syncer.Job{}, msg.SetupNoSlots.Err()
 	}
+	if c.PairedSteam {
+		if _, err := c.checkSteamPair(g, emulatorID, job); err != nil {
+			return syncer.Job{}, err
+		}
+	}
 	return job, nil
 }
