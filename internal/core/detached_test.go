@@ -36,7 +36,9 @@ func TestStartAndEndSession(t *testing.T) {
 	require.True(t, c.SessionOpen(id))
 	info, ok := c.readSession(id)
 	require.True(t, ok)
-	require.Equal(t, sessionInfo{Game: id, Detached: true}, info)
+	require.Equal(t, id, info.Game)
+	require.True(t, info.Detached && info.Published)
+	require.NotNil(t, info.Pending)
 	requireLocalLockFree(t, c, id)
 	_, playing := c.playing.Load(id)
 	require.False(t, playing, "still marked as playing in this process")
@@ -155,8 +157,7 @@ func TestEndSessionFailureEndsSession(t *testing.T) {
 	require.Empty(t, c.PendingSessions())
 }
 
-// A session whose cloud was removed meanwhile has nothing to upload or
-// release: ending it drops the marker instead of leaving it open for good.
+// Removing the remote cannot confirm a pending upload.
 func TestEndSessionWithoutCloud(t *testing.T) {
 	c, id, _, _ := newPlayable(t)
 	_, err := c.StartSession(context.Background(), id, "", &recordUI{})
@@ -167,7 +168,7 @@ func TestEndSessionWithoutCloud(t *testing.T) {
 
 	_, _, err = c.EndSession(context.Background(), id)
 	require.NoError(t, err)
-	require.NoFileExists(t, c.sessionMarkerPath(id))
+	requireMarker(t, c, id, true)
 	require.False(t, c.SessionOpen(id))
 }
 

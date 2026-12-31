@@ -7,6 +7,10 @@
 
 <h1 align="center">Carryover</h1>
 
+> **Paired Steam branch** · Start with [setup, limits and recovery](docs/paired-steam.md).
+> Desktop sync on this branch requires approval on both devices. Build these sources
+> for both computers. Upstream downloads below use the original policy.
+
 <p align="center">
   <strong>Carry your game saves between PCs, Macs, Steam Deck and Android using your own cloud storage.</strong>
 </p>

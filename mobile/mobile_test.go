@@ -241,6 +241,11 @@ func TestFlow(t *testing.T) {
 	_, err = BeginSession(key, "")
 	require.Error(t, err, "second start of an open session")
 
+	// The user chose local play. The PC's lock must still be intact
+	// until that PC finishes, simulated here in the test remote.
+	require.FileExists(t, lockFile)
+	require.NoFileExists(t, filepath.Join(filepath.Dir(lockFile), "manifest.json"))
+	require.NoError(t, os.Remove(lockFile))
 	require.NoError(t, os.WriteFile(filepath.Join(saves, "game2.srm"), []byte("played"), 0o644))
 	ended := decode[EndOutcome](t)(EndSession(key))
 	require.NotNil(t, ended.Notice)

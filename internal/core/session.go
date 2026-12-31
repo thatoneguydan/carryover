@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/akfaiz/carryover/internal/app/msg"
@@ -141,22 +140,22 @@ func (c *Core) Play(ctx context.Context, gameID string, opt RunOptions, ui Sessi
 // playSession is a play session between its start (the sync before playing,
 // the local and cloud locks) and its end (the upload, the release).
 type playSession struct {
-	c           *Core
-	key, ckey   string // SyncKey (sync state) and CloudKey (cloud folder, locks, marker)
-	emuID       string
-	game        library.Game // as the library catalog left it during the sync before playing
-	job         syncer.Job
-	eng         *syncer.Engine
-	doSync      bool
-	lock        *syncer.LocalLock
-	lockWritten chan struct{} // closed once the cloud lock is taken (or won't be)
-	res         SessionResult // PreAction, PreOffline
+	c         *Core
+	key, ckey string // SyncKey (sync state) and CloudKey (cloud folder, locks, marker)
+	emuID     string
+	game      library.Game // as the library catalog left it during the sync before playing
+	job       syncer.Job
+	eng       *syncer.Engine
+	doSync    bool
+	lock      *syncer.LocalLock
+	info      sessionInfo
+	res       SessionResult // PreAction, PreOffline
 }
 
 // beginPlay starts a play session of game with the profile emuID: it takes the
 // game's local lock, syncs before playing (asking ui what to do about
 // conflicts, failures and another device's lock), writes the session marker
-// and takes the cloud lock in the background. launch describes how the game
+// and publishes its pending state before launch. launch describes how the game
 // starts, for the log. A detached session has no process waiting for the game:
 // its marker says so, and no session watcher is started (the caller ends it
 // with EndSession).
@@ -205,79 +204,9 @@ func (c *Core) beginPlay(ctx context.Context, game library.Game, emuID string, o
 			log.Printf("play %s: %v", key, err)
 			return s, err
 		}
+		err = s.prepare(ctx, detached, ui)
 	}
-
-	s.lockWritten = make(chan struct{})
-	if !s.doSync {
-		close(s.lockWritten)
-		return s, nil
-	}
-	preCtx, preDone := cancelablePhase(ctx, ui)
-	ui.Status("sync", msg.SessionChecking.Msg())
-	var (
-		action  syncer.Action
-		other   *syncer.Lock
-		planned bool
-	)
-	err = c.Online(preCtx)
-	isOffline := offline(preCtx, err)
-	if !isOffline {
-		// Not reachable for another reason (e.g. the login expired): the
-		// sync below fails with it and the user is asked as before.
-		s.game, s.job, action, other, planned, err = c.syncBeforePlay(preCtx, s.eng, s.game, s.job, emuID, ckey, ui)
-		// The connection dropped while comparing: nothing was changed yet,
-		// so it is the same as being offline. Once a download has started
-		// it isn't (the saves may be half replaced): the user decides.
-		isOffline = !planned && offline(preCtx, err)
-	}
-	if preDone() || ctx.Err() != nil {
-		// Cancelled by the user, or the whole session was: not a sync error,
-		// and the game isn't launched.
-		log.Printf("play %s: cancelled before launch", key)
-		return s, ErrCancelled
-	}
-	if isOffline {
-		log.Printf("play %s: offline, starting without syncing: %v", key, err)
-		s.res.PreOffline = true
-		ui.Status("offline", msg.SessionOfflineNoSync.Msg())
-		pause(ctx, offlineNotice)
-		action, other, err = syncer.ActionNone, nil, nil
-	}
-	s.res.PreAction = action
-	if err != nil {
-		c.States.SetError(key, err)
-		if errors.Is(err, ErrCancelled) || !ui.ConfirmSyncFailure(ctx, s.game, err, true) {
-			log.Printf("play %s: not launched after the sync before playing failed: %v", key, err)
-			return s, ErrCancelled
-		}
-		log.Printf("play %s: launching although the sync before playing failed", key)
-		err = nil
-	}
-	if other != nil {
-		log.Printf("play %s: cloud lock held by another device since %s", key, other.Since.UTC().Format(time.RFC3339))
-		if !ui.ConfirmLock(ctx, s.game, other) {
-			log.Printf("play %s: not launched (locked by another device)", key)
-			return s, ErrCancelled
-		}
-	}
-	// Mark the game as being played without delaying its start; the
-	// release afterwards waits for this write. The marker lets a later
-	// run release the lock if this process is killed (RecoverSessions),
-	// and the session watcher upload the saves (FinishSession), also
-	// after playing offline, if the connection is back by then.
-	c.writeSession(ckey, sessionInfo{Game: s.game.ID, Emulator: emuID, Detached: detached})
-	if c.WatchSession != nil && !detached {
-		go c.WatchSession(ckey)
-	}
-	if isOffline {
-		close(s.lockWritten) // no cloud lock to take
-	} else {
-		go func() {
-			defer close(s.lockWritten)
-			_ = s.eng.AcquireLock(ctx, ckey)
-		}()
-	}
-	return s, nil
+	return s, err
 }
 
 // close releases what this process holds of the session: the local lock and
@@ -307,7 +236,12 @@ func (s *playSession) end(ui SessionUI) (syncer.Action, error) {
 	err := c.Online(upCtx)
 	isOffline := offline(upCtx, err)
 	if !isOffline {
-		action, err = c.syncWithUI(upCtx, s.eng, s.game, s.job, ui, false)
+		if err == nil {
+			err = c.publishIfNeeded(upCtx, s.eng, s.job, &s.info)
+		}
+		if err == nil {
+			action, err = c.syncWithUI(upCtx, s.eng, s.game, s.job, ui, false)
+		}
 		// An upload cut short changes nothing locally, and the next push
 		// repairs what it left in the cloud.
 		isOffline = offline(upCtx, err)
@@ -329,27 +263,19 @@ func (s *playSession) end(ui SessionUI) (syncer.Action, error) {
 		c.States.SetError(key, err)
 		ui.ConfirmSyncFailure(postCtx, s.game, err, false)
 	}
-	if isOffline {
-		// The cloud lock (if it was taken) can't be released now: keep the
-		// marker, so the next start or sync releases it (RecoverSessions).
-		// Ended tells the session watcher this session wasn't killed.
-		c.writeSession(ckey, sessionInfo{Game: s.game.ID, Emulator: s.emuID, Ended: true})
+	if err != nil || action == syncer.ActionConflict {
+		// The watcher may retry network failures, but must never undo an
+		// explicit cancellation or decide a conflict without the player.
+		s.info.Ended = true
+		s.info.Paused = errors.Is(err, ErrCancelled) || action == syncer.ActionConflict
+		c.writeSession(ckey, s.info)
 	} else {
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			<-s.lockWritten
-			if err := s.eng.ReleaseLock(postCtx, ckey); err == nil {
-				c.clearSession(ckey)
-			} else {
-				log.Printf("play %s: release cloud lock: %v", key, err)
-			}
-		})
-		wg.Go(func() {
-			if err := c.SyncLibrary(postCtx); err != nil {
-				log.Printf("library sync: %v", err)
-			}
-		})
-		wg.Wait()
+		// Apply retired only our verified records. Another device may
+		// still be playing, so never issue a blanket unlock here.
+		c.clearSession(ckey)
+		if err := c.SyncLibrary(postCtx); err != nil {
+			log.Printf("library sync: %v", err)
+		}
 	}
 	return action, err
 }
@@ -401,7 +327,6 @@ func (c *Core) StartSession(ctx context.Context, gameID, emulator string, ui Ses
 		return out, err
 	}
 	defer s.close()
-	<-s.lockWritten // the session must hold the cloud lock before the game starts
 	c.rememberProfile(s.game, emuID)
 	return out, nil
 }
@@ -429,7 +354,8 @@ func (c *Core) EndSession(ctx context.Context, cloudKey string) (finished bool, 
 		return c.FinishSession(ctx, cloudKey, 0)
 	}
 	if !c.CloudConfigured() {
-		c.clearSession(cloudKey) // the cloud was removed meanwhile: nothing to upload or release
+		info.Ended = true
+		c.writeSession(cloudKey, info) // retain the unsent session until this remote returns
 		return false, nil, nil
 	}
 	finished, notice, err = c.FinishSession(ctx, cloudKey, 0)
@@ -447,7 +373,7 @@ func (c *Core) EndSession(ctx context.Context, cloudKey string) (finished bool, 
 // session was finished meanwhile or the game was started again, so a retry in
 // the background can never end a session that is being played.
 func (c *Core) EndPending(ctx context.Context, cloudKey string) (finished bool, notice *Notice, err error) {
-	return c.finishSession(ctx, cloudKey, 0, true)
+	return c.finishSession(ctx, cloudKey, 0, true, false)
 }
 
 // PendingSession is a session whose game has closed but whose saves aren't
@@ -480,52 +406,38 @@ func (c *Core) PendingSessions() []PendingSession {
 	return out
 }
 
-// syncBeforePlay is the sync before a game starts: it compares the saves,
-// fetching the library catalog and the cloud lock meanwhile, and applies the
-// result. It returns the game and job as the catalog left them, the lock of
-// another device (nil if none), and planned=true once comparing succeeded
-// (from then on, files may have changed).
-func (c *Core) syncBeforePlay(ctx context.Context, eng *syncer.Engine, game library.Game, job syncer.Job, emuID, ckey string, ui SessionUI) (_ library.Game, _ syncer.Job, action syncer.Action, other *syncer.Lock, planned bool, err error) {
-	// The library catalog and the cloud lock don't depend on this game's
-	// saves: fetch them while the saves are compared (each round trip
-	// costs seconds on some providers).
-	libDone := make(chan struct{})
-	go func() {
-		defer close(libDone)
-		if err := c.SyncCatalog(ctx); err != nil {
-			log.Printf("library sync: %v", err)
-		}
-	}()
-	lockChecked := make(chan struct{})
-	go func() {
-		defer close(lockChecked)
-		if l, err := eng.CheckLock(ctx, ckey); err == nil {
-			other = l
-		}
-	}()
-	plan, err := eng.Plan(ctx, job)
-	<-libDone
-	<-lockChecked
-	if err == nil && ctx.Err() == nil {
-		// The catalog may have brought new save locations or filters for this
-		// game. A plan made with the old ones could upload or delete files the
-		// new ones treat differently, so plan again with the new job.
-		if g, gerr := c.Library.Get(game.ID); gerr == nil {
-			if j, jerr := c.JobFor(g, emuID); jerr == nil && !reflect.DeepEqual(j, job) {
-				game, job = g, j
-				plan, err = eng.Plan(ctx, job)
-			}
-		}
+// Re-read the job after merging the library. New filters, a different cloud
+// key, or failed eligibility checks invalidate the old plan.
+func (s *playSession) syncBeforePlay(ctx context.Context, ui SessionUI) (syncer.Action, error) {
+	done := make(chan error, 1)
+	go func() { done <- s.c.SyncCatalog(ctx) }()
+	plan, err := s.eng.Plan(ctx, s.job)
+	catalogErr := <-done
+	game, getErr := s.c.Library.Get(s.game.ID)
+	if getErr != nil {
+		return syncer.ActionNone, errors.Join(ErrCancelled, getErr)
+	}
+	job, jobErr := s.c.JobFor(game, s.emuID)
+	if jobErr != nil {
+		return syncer.ActionNone, errors.Join(ErrCancelled, jobErr)
+	}
+	if job.GameID != s.ckey {
+		return syncer.ActionNone, errors.Join(ErrCancelled, errors.New("save profile changed during launch, please retry"))
+	}
+	if catalogErr != nil {
+		return syncer.ActionNone, catalogErr
+	}
+	if !reflect.DeepEqual(s.job, job) {
+		s.game, s.job = game, job
+		plan, err = s.eng.Plan(ctx, s.job)
 	}
 	if err != nil {
-		return game, job, syncer.ActionNone, other, false, err
+		return syncer.ActionNone, err
 	}
-	action, err = c.resolveAndApply(ctx, eng, game, plan, ui, true)
-	return game, job, action, other, true, err
+	return s.c.resolveAndApply(ctx, s.eng, s.game, plan, ui, true)
 }
 
-// offlineNotice is how long "Offline — playing without syncing" stays up
-// before the game starts, so the user sees why nothing was synced.
+// offlineNotice is how long to display the missing save-path notice.
 var offlineNotice = 1500 * time.Millisecond
 
 // localLockWait is how long Play waits for another Carryover process to let
@@ -613,10 +525,15 @@ func (c *Core) syncWithUI(ctx context.Context, eng *syncer.Engine, game library.
 func (c *Core) resolveAndApply(ctx context.Context, eng *syncer.Engine, game library.Game, plan *syncer.Plan, ui SessionUI, before bool) (syncer.Action, error) {
 	res := syncer.ResolveAuto
 	if plan.Action == syncer.ActionConflict {
+		if err := eng.CheckPending(ctx, plan.Job.GameID); err != nil {
+			return syncer.ActionNone, err
+		}
 		res = ui.ResolveConflict(ctx, game, plan, before)
 		if res == syncer.ResolveAuto {
 			// Leave both sides untouched; flag the conflict for later.
-			_, _ = eng.Apply(ctx, plan, syncer.ResolveAuto)
+			if _, err := eng.Apply(ctx, plan, syncer.ResolveAuto); err != nil && !errors.Is(err, syncer.ErrConflict) {
+				return syncer.ActionNone, err
+			}
 			return syncer.ActionConflict, nil
 		}
 	}
@@ -734,7 +651,7 @@ func (c *Core) launchSpec(game library.Game, dev library.DeviceConfig, opt RunOp
 }
 
 // HeadlessUI is a SessionUI that never blocks: conflicts are skipped (both
-// sides kept, flagged for the GUI), locks and sync failures don't stop play.
+// sides kept, flagged for the GUI). A warning requires an interactive launch.
 type HeadlessUI struct {
 	Logf func(format string, args ...any)
 }
@@ -752,11 +669,11 @@ func (h HeadlessUI) ResolveConflict(_ context.Context, g library.Game, _ *syncer
 }
 func (h HeadlessUI) ConfirmLock(_ context.Context, g library.Game, l *syncer.Lock) bool {
 	h.logf("%s: warning, also being played on %s since %s", g.Name, l.DeviceName, l.Since.Local().Format(time.Kitchen))
-	return true
+	return false
 }
 func (h HeadlessUI) ConfirmSyncFailure(_ context.Context, g library.Game, err error, _ bool) bool {
 	h.logf("%s: sync failed: %v", g.Name, err)
-	return true
+	return false
 }
 func (h HeadlessUI) GameRunning(bool)      {}
 func (h HeadlessUI) SyncCancelable(func()) {}

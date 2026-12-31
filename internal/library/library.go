@@ -53,6 +53,10 @@ const (
 
 // DeviceConfig is the per-device part of a game.
 type DeviceConfig struct {
+	// A reciprocal opt-in from this installation. Empty in stock catalogs.
+	PairWith    string            `json:"pairWith,omitempty"`
+	PairAppID   string            `json:"pairAppId,omitempty"`
+	PairBinding string            `json:"pairBinding,omitempty"`
 	DeviceName  string            `json:"deviceName"`
 	Paths       map[string]string `json:"paths,omitempty"` // SaveSlot.Key -> path (may contain tokens)
 	Exe         string            `json:"exe,omitempty"`

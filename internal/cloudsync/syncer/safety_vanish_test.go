@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -119,7 +118,7 @@ func TestStalePlanDoesNotUploadOverNewerCloud(t *testing.T) {
 	plan, err := pc.Plan(context.Background(), pcJob)
 	require.NoError(t, err)
 	require.Equal(t, ActionConflict, plan.Action)
-	plan.plannedAt = time.Now().Add(-time.Minute) // the user took a while to answer
+	// The second upload can complete before the prompt has even rendered.
 
 	write(t, deckSaves, "slot1.sav", "deck-edit-2!") // meanwhile the deck pushes again
 	mustSync(t, deck, deckJob, ResolveAuto, ActionPush)

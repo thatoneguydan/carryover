@@ -79,7 +79,7 @@ func requireMarker(t *testing.T, c *Core, key string, ended bool) {
 	require.Equal(t, ended, info.Ended)
 }
 
-// Offline before and after: the game starts without a prompt, nothing is
+// Offline before and after: the game starts with explicit confirmation, nothing is
 // recorded as a sync error, and the next session online uploads the saves.
 func TestPlayOffline(t *testing.T) {
 	c, id, saves, cloudDir := newPlayable(t)
@@ -90,7 +90,7 @@ func TestPlayOffline(t *testing.T) {
 	require.FileExists(t, filepath.Join(saves, "launched.txt"), "game didn't run")
 	require.True(t, res.PreOffline)
 	require.ErrorIs(t, res.PostError, ErrOffline)
-	require.Zero(t, ui.failures, "asked about a sync failure while offline")
+	require.Equal(t, 1, ui.failures, "expected confirmation before offline play")
 	require.Contains(t, ui.phases, "offline")
 	st, _ := c.States.Load(id)
 	require.Empty(t, st.LastError, "offline recorded as a sync error")
@@ -245,7 +245,7 @@ func TestPlayOfflineThenConflict(t *testing.T) {
 	require.NoError(t, res.PostError)
 	require.Equal(t, syncer.ActionConflict, res.PostAction)
 	require.Equal(t, []bool{false}, ui.conflicts, "expected one conflict prompt, after playing")
-	require.Zero(t, ui.failures)
+	require.Equal(t, 1, ui.failures)
 
 	local, _ := os.ReadFile(filepath.Join(saves, "a.sav"))
 	require.Equal(t, "save", string(local), "local saves overwritten")
@@ -257,8 +257,8 @@ func TestPlayOfflineThenConflict(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, st.Conflict, "conflict not flagged")
 	require.Empty(t, st.LastError)
-	require.NoFileExists(t, filepath.Join(cloudDir, "games", id, "lock.json"))
-	require.NoFileExists(t, c.sessionMarkerPath(id))
+	require.FileExists(t, filepath.Join(cloudDir, "games", id, "lock.json"))
+	requireMarker(t, c, id, true)
 }
 
 func mustJob(t *testing.T, c *Core, id string) syncer.Job {

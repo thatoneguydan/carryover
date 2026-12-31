@@ -132,7 +132,7 @@ func NewUpdateService(c *core.Core, bus *Bus, o UpdateOptions) *UpdateService {
 	_, err := update.Parse(o.Current)
 	return &UpdateService{
 		c: c, bus: bus, target: o.Target, current: o.Current, dir: o.Dir, client: o.Client, only: o.Channel,
-		state: UpdateState{Status: UpdateIdle, Supported: err == nil, Current: o.Current},
+		state: UpdateState{Status: UpdateIdle, Supported: err == nil && !c.PairedSteam, Current: o.Current},
 	}
 }
 
