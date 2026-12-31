@@ -1,6 +1,6 @@
 # Carryover for Millennium
 
-The Windows desktop plugin adds a **Carryover** status button to the game's Play bar. Hover to preview the latest report, or click to see the device, time and details. Tab and Enter work too. Escape or moving focus closes the details. The button leaves Steam's Play control, game art and existing cloud indicators alone.
+The Windows desktop plugin adds a **Carryover** cloud button to the game's Play bar. Hover or focus it to preview the latest report. Click or press Enter to keep the details open. Escape, another click or moving focus dismisses them. In narrow windows the button can collapse to the icon. The button leaves Steam's Play control, game art and existing cloud indicators alone.
 
 The plugin displays a local report. Carryover's launcher handles downloads, uploads, conflicts and launch warnings. A Steam update that changes the Play bar can hide the button without affecting those checks. Open Carryover's panel in Millennium to review all paired games. Tab to a game and use Enter or Space for details.
 
@@ -33,4 +33,4 @@ The frontend rereads the local report every five seconds. This interval does not
 
 The version 1 report has an ISO 8601 `updatedAt` and a `games` array. Each item includes the local Steam shortcut's 32-bit `appId`, Carryover's `gameId`, `name`, `state`, `device`, ISO 8601 `checkedAt` and optional `detail`. Supported states are `synced`, `playing`, `pending`, `conflict`, `offline`, `unknown`, `syncing` and `error`.
 
-The Play bar button requires a single visible stats area and an unambiguous matching Steam ID. Signed and unsigned representations of the same ID match. Duplicate IDs are hidden. Names and artwork never select a game. If a plugin or Steam update changes the layout, the panel remains available. The automated checks use a simulated Library. Confirm the layout against the installed desktop client before depending on the indicator.
+The Play bar button requires a single visible stats area and an unambiguous matching Steam ID. It uses Millennium's class map first. A second check can recognize the Play and status columns from their matching game information if the map changes. Signed and unsigned representations of the same ID match. Duplicate IDs are hidden. Names and artwork never select a game. If a plugin or Steam update changes the layout, the panel remains available. The automated checks use a simulated Library. Confirm the layout against the installed desktop client before depending on the indicator.

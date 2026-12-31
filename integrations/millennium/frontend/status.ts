@@ -1,3 +1,4 @@
+// Both plugins consume the same local report. No device or path comes from Steam.
 const labels = {
     synced: "Synced", playing: "In use", pending: "Sync pending", conflict: "Save conflict",
     offline: "Offline", unknown: "Unverified", syncing: "Syncing", error: "Sync error",
@@ -44,14 +45,16 @@ export function decode(raw: string): Snapshot {
         return { games: [], message: "Could not read this status file. Refresh it from Carryover." };
     }
     const unique = new Map<string, Game>();
+    const seen = new Set<string>();
     const duplicates = new Set<string>();
     for (const item of data.games) {
         const id = appId(item?.appId);
         if (!id) continue;
-        if (unique.has(id)) {
+        if (seen.has(id)) {
             duplicates.add(id);
             continue;
         }
+        seen.add(id);
         const name = text(item.name, 128);
         if (!name || !text(item.gameId, 128)) continue;
         const state: State = typeof item.state === "string" && Object.hasOwn(labels, item.state) ? item.state : "unknown";
@@ -68,11 +71,17 @@ export function decode(raw: string): Snapshot {
     return { games, message };
 }
 
+export function deviceName(name: string) {
+    return /^steam[ _-]?deck$/i.test(name.trim()) ? "Steam Deck" : name.trim();
+}
+
 export function describe(game: Game, now: number) {
     const age = now - game.checked;
     const stale = !Number.isFinite(age) || age < -30_000 || age >= maxAge;
+    const device = deviceName(game.device);
+    const shortLabel = stale ? "Last known" : labels[game.state];
     const label = (stale ? "Last known · " : "") + labels[game.state] +
-        ((game.state === "playing" || game.state === "pending") && game.device ? " · " + game.device : "");
+        ((game.state === "playing" || game.state === "pending") && device ? " · " + device : "");
     const color = stale ? "#bdc7d2"
         : game.state === "synced" ? "#91c75c"
         : ["pending", "conflict", "error"].includes(game.state) ? "#ffc067"
@@ -80,9 +89,13 @@ export function describe(game: Game, now: number) {
     const when = !Number.isFinite(age) ? "Check time unavailable"
         : age < -30_000 ? "Check time is in the future"
         : "Checked " + new Date(game.checked).toLocaleString();
+    const waiting = !stale && game.state === "pending" && game.detail.startsWith("A session started ");
+    const hint = stale ? "This report may be out of date. Carryover checks again at launch."
+        : waiting ? "Finish the game on " + (device || "the other device") + " and let it finish syncing before you play here."
+        : game.state === "offline" ? "Reconnect before switching devices."
+        : "";
     const details = [
-        game.device && "Device · " + game.device, when, game.detail,
-        stale && "This report may be out of date. Carryover checks again at launch.",
+        device && (game.state === "synced" ? "Last upload · " : "Device · ") + device, when, game.detail, hint,
     ].filter(Boolean).join("\n");
-    return { label, color, details };
+    return { label, color, details, stale, shortLabel };
 }

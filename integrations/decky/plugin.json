@@ -1,0 +1,10 @@
+{
+  "name": "Carryover",
+  "author": "Carryover contributors",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["saves", "library"],
+    "description": "Check the status of your paired Carryover saves beside Play and in Quick Access."
+  }
+}

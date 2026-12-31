@@ -1,0 +1,16 @@
+[Unit]
+Description=Carryover Steam save status
+ConditionUser=!root
+ConditionFileIsExecutable=%h/.local/bin/carryover-paired
+ConditionPathExists=%h/.config/Carryover Paired/settings.json
+
+[Service]
+Environment="CARRYOVER_HOME=%h/.config/Carryover Paired"
+ExecStart=%h/.local/bin/carryover-paired steam-status --watch
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=default.target
