@@ -1,9 +1,9 @@
 [plugin]
 id = "io.carryover.status"
 name = "Carryover"
-version = "0.2.0"
+version = "0.3.0"
 author = "Carryover contributors"
-description = "Show the latest save check from Carryover for paired games."
+description = "Show save checks and live sync progress for paired games in the Steam Library."
 
 [backend]
 entry = "backend/main.lua"

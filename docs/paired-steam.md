@@ -23,6 +23,19 @@ The detached watcher retries interrupted uploads with backoff for up to 72 hours
 
 If a device is lost, first preserve all surviving saves. Run `carryover steam-pending <game-id>` to find the device and session IDs. Only when that particular session is unrecoverable, run `carryover steam-retire <game-id> <device-id> <session-id> --confirm-lost-device`. This removes a warning. It cannot recover unsent progress. If the lost device returns, back up its local data before reconnecting.
 
+## Play with Steam’s own dialogs
+
+For an approved game with a single native profile and an existing launcher, Steam can show **Cloud Status** beside Play and ask you what to do if a save needs attention. Carryover uses your configured storage. These games remain outside Valve’s Steam Cloud service.
+
+1. Install the updated paired binary, the status watcher and the matching plugin below. Check that the plugin lists the paired game once. Keep the watcher running.
+2. In the outer launcher, set `CARRYOVER_STEAM_APPID` to this machine’s approved unsigned shortcut ID **only for the child process** running `carryover run GAME_ID`. Keep the original target, launch options, approval check and any recursion guard. Both modes of a graphics picker must use the same save profile. Don’t wrap the launcher a second time.
+3. Use the standard `Carryover Paired` profile under the user’s roaming configuration directory on Windows or `~/.config` on SteamOS. The in-client route uses the registered launch command. Keep the ordinary wrapper for custom `-- %command%` overrides or emulator selection. Omit `--headless` and `--no-sync`.
+4. Test with disposable saves. Check the cloud next to Play, a clean launch and exit, Cancel on an unfinished session, and both sides of a conflict. Verify that an unpaired title and a Steam Cloud title are unchanged.
+
+Routine checks and uploads have no Carryover window. If another device has an unfinished session, close the game there and let it sync. **Play anyway** can create divergent progress. A conflict offers the local and cloud copies with a second confirmation before replacing one. Cancel before launch leaves the game closed. Deferring a conflict after play keeps both copies.
+
+Only the launcher can perform a transfer. It publishes a short-lived `steam-session.json` beside the status report. The plugin returns one choice for the current prompt ID. The two-minute prompt timeout cancels an unanswered launch even when the plugin fails or Steam closes. It never expires a device’s save lock. If prompts stop appearing, check the plugin and watcher before retrying. Removing the per-process variable restores the ordinary Carryover interface while keeping sync checks enabled.
+
 ## Steam Deck status
 
 Follow the [Decky plugin guide](../integrations/decky/README.md) to install the user status watcher and the Decky ZIP. Open Quick Access → Decky → Carryover for details. The Library indicator is passive so controller focus stays on the normal Steam controls. Launch-time checks run even when the panel is closed.

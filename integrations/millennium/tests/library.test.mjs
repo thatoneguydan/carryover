@@ -49,7 +49,7 @@ test("compact indicator remains accessible and supports hover, pin and dismissal
     const [game] = decode(report(entry)).games;
     b.update(game, now);
     assert.equal(b.button.lastElementChild.style.display, "none");
-    assert.match(b.button.getAttribute("aria-label"), /Synced/);
+    assert.match(b.button.getAttribute("aria-label"), /Up to date/);
     b.button.getBoundingClientRect = () => ({ left: 4, top: 18, bottom: 54 });
     b.button.onmouseenter();
     await new Promise(resolve => setTimeout(resolve, 250));
